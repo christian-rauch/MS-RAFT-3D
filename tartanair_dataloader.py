@@ -5,9 +5,241 @@ from typing import Sequence
 import numpy as np
 import torch
 from scipy.spatial.transform import Rotation
-from torch.utils.data import IterableDataset, DataLoader
+from torch.utils.data import IterableDataset
 
 import tartanair as ta
+
+
+# ------------------------------------------------------------------
+# Camera-induced scene flow
+# ------------------------------------------------------------------
+
+def compute_scene_flow(
+    depth1: torch.Tensor,
+    pose1: torch.Tensor,
+    pose2: torch.Tensor,
+    intrinsics: torch.Tensor,
+):
+    """
+    Compute camera-induced scene flow analytically from:
+
+        depth1
+        pose1
+        pose2
+        camera intrinsics
+
+    The output uses the RAFT-3D representation:
+
+        flowxyz[..., 0] = du
+        flowxyz[..., 1] = dv
+        flowxyz[..., 2] = 1/Z2 - 1/Z1
+
+    Camera convention:
+
+        x = right
+        y = down
+        z = forward
+
+    Poses:
+
+        camera-to-world
+
+    Inputs:
+        depth1:     [B, H, W]
+        pose1:      [B, 4, 4]
+        pose2:      [B, 4, 4]
+        intrinsics: [4]
+
+    Returns
+    -------
+    flowxyz:
+        [B, H, W, 3]
+
+    flow3d:
+        [B, H, W, 3]
+        Metric (dx, dy, dz) between the two point clouds.
+
+    valid:
+        [B, H, W]
+    """
+
+    depth1 = depth1.float()
+    pose1 = pose1.float()
+    pose2 = pose2.float()
+    intrinsics = intrinsics.float()
+
+    batch_size, h, w = depth1.shape
+
+    fx, fy, cx, cy = intrinsics
+
+    # --------------------------------------------------------------
+    # Pixel coordinates.
+    # --------------------------------------------------------------
+
+    v, u = torch.meshgrid(
+        torch.arange(
+            h,
+            device=depth1.device,
+            dtype=depth1.dtype,
+        ),
+        torch.arange(
+            w,
+            device=depth1.device,
+            dtype=depth1.dtype,
+        ),
+        indexing="ij",
+    )
+
+    # Expand for batch: [1, H, W]
+    u = u.unsqueeze(0)
+    v = v.unsqueeze(0)
+
+    # --------------------------------------------------------------
+    # Valid source depth.
+    # --------------------------------------------------------------
+
+    valid_depth = (
+        torch.isfinite(depth1)
+        & (depth1 > 0)
+    )
+
+    # --------------------------------------------------------------
+    # Back-project image 1 into 3-D.
+    #
+    # OpenCV convention:
+    #
+    #   x = right
+    #   y = down
+    #   z = forward
+    #
+    #   x = (u-cx) * z / fx
+    #   y = (v-cy) * z / fy
+    #   z = depth
+    # --------------------------------------------------------------
+
+    z1 = depth1
+    x1 = (u - cx) * z1 / fx
+    y1 = (v - cy) * z1 / fy
+
+    points1 = torch.stack(
+        [
+            x1,
+            y1,
+            z1,
+            torch.ones_like(z1),
+        ],
+        dim=-1,
+    )
+
+    # --------------------------------------------------------------
+    # Camera 1 -> camera 2.
+    #
+    # pose1 and pose2 are:
+    #
+    #   T_world_cam1
+    #   T_world_cam2
+    #
+    # Therefore:
+    #
+    #   T_cam2_cam1 =
+    #       inv(T_world_cam2) @ T_world_cam1
+    # --------------------------------------------------------------
+
+    T_cam2_from_cam1 = (
+        torch.linalg.inv(pose2)
+        @ pose1
+    )
+
+    # points1: [B, H, W, 4]
+    # T_cam2_from_cam1: [B, 4, 4]
+    # Reshape for matrix multiplication: [B, H*W, 4]
+    points1_flat = points1.reshape(batch_size, -1, 4)
+    # Apply transformation: [B, H*W, 4] @ [B, 4, 4].T = [B, H*W, 4]
+    points2_flat = torch.matmul(
+        points1_flat,
+        T_cam2_from_cam1.transpose(-2, -1),
+    )
+    # Reshape back: [B, H, W, 4]
+    points2 = points2_flat.reshape(batch_size, h, w, 4)
+
+    x2 = points2[..., 0]
+    y2 = points2[..., 1]
+    z2 = points2[..., 2]
+
+    # --------------------------------------------------------------
+    # Valid transformed points.
+    # --------------------------------------------------------------
+
+    valid = (
+        valid_depth
+        & torch.isfinite(x2)
+        & torch.isfinite(y2)
+        & torch.isfinite(z2)
+        & (z2 > 0)
+    )
+
+    # --------------------------------------------------------------
+    # Project into image 2.
+    # --------------------------------------------------------------
+
+    u2 = fx * x2 / z2 + cx
+    v2 = fy * y2 / z2 + cy
+
+    valid &= (
+        torch.isfinite(u2)
+        & torch.isfinite(v2)
+        & (u2 >= 0)
+        & (u2 <= w - 1)
+        & (v2 >= 0)
+        & (v2 <= h - 1)
+    )
+
+    # --------------------------------------------------------------
+    # Optical flow.
+    # --------------------------------------------------------------
+
+    flow_u = u2 - u
+    flow_v = v2 - v
+
+    # --------------------------------------------------------------
+    # RAFT-3D third component:
+    #
+    #     1/Z2 - 1/Z1
+    #
+    # This is inverse-depth change, not metric Z displacement.
+    # --------------------------------------------------------------
+
+    flow_z = 1.0 / z2 - 1.0 / z1
+
+    flow_uviz = torch.stack(
+        [
+            flow_u,
+            flow_v,
+            flow_z,
+        ],
+        dim=-1,
+    )
+
+    # --------------------------------------------------------------
+    # Metric 3-D scene flow: real dx, dy, dz between the two
+    # point clouds.
+    # --------------------------------------------------------------
+
+    flow3d = torch.stack(
+        [
+            x2 - x1,
+            y2 - y1,
+            z2 - z1,
+        ],
+        dim=-1,
+    )
+
+    # Remove invalid values.
+    invalid_mask = ~valid.unsqueeze(-1)
+    flow_uviz = torch.where(invalid_mask, torch.zeros_like(flow_uviz), flow_uviz)
+    flow3d = torch.where(invalid_mask, torch.zeros_like(flow3d), flow3d)
+
+    return flow_uviz, flow3d, valid
 
 
 class TartanAirSceneFlowDataset(IterableDataset):
@@ -67,8 +299,10 @@ class TartanAirSceneFlowDataset(IterableDataset):
         camera: str = "lcam_front",
         frame_sep: int = 1,
         image_size: Sequence[int] | None = (640, 640),
+        batch_size: int = 4,
         subset_framenum: int = 200,
         loader_workers: int = 0,
+        seq_stride: int = 1,
     ):
         super().__init__()
 
@@ -79,8 +313,10 @@ class TartanAirSceneFlowDataset(IterableDataset):
         self.camera = camera
         self.frame_sep = int(frame_sep)
         self.image_size = image_size
+        self.batch_size = batch_size
         self.subset_framenum = subset_framenum
         self.loader_workers = loader_workers
+        self.seq_stride = int(seq_stride)
 
         if not self.trajectories:
             raise ValueError(
@@ -90,6 +326,11 @@ class TartanAirSceneFlowDataset(IterableDataset):
         if self.frame_sep < 1:
             raise ValueError(
                 "frame_sep must be >= 1."
+            )
+
+        if self.seq_stride < 1:
+            raise ValueError(
+                "seq_stride must be >= 1."
             )
 
         ta.init(str(self.root))
@@ -187,6 +428,97 @@ class TartanAirSceneFlowDataset(IterableDataset):
             batch_shape + (4, 4)
         )
 
+
+    @staticmethod
+    def pose_to_matrix_tf(pose: torch.Tensor) -> torch.Tensor:
+        """
+        Convert a TartanAir pose to a 4x4 camera-to-world matrix in
+        OpenCV camera coordinates.
+
+        Input:
+            [..., 7]
+
+        [tx, ty, tz, qx, qy, qz, qw]
+
+        Input convention:
+            x = forward
+            y = right
+            z = down
+
+        Output convention:
+            x = right
+            y = down
+            z = forward
+
+        The transformation remains camera-to-world:
+
+            p_world = T_world_cam @ p_cam
+        """
+        if pose.shape[-1] != 7:
+            raise ValueError(
+                f"Expected pose with last dimension 7, "
+                f"got shape {pose.shape}."
+            )
+
+        if not pose.is_floating_point():
+            raise TypeError("pose must have a floating-point dtype.")
+
+        # Translation and quaternion.
+        t = pose[..., :3]
+        q = pose[..., 3:7]
+
+        # Quaternion components (xyzw).
+        x, y, z, w = q.unbind(dim=-1)
+
+        # Quaternion to rotation matrix.
+        xx, yy, zz = x * x, y * y, z * z
+        xy, xz, yz = x * y, x * z, y * z
+        xw, yw, zw = x * w, y * w, z * w
+
+        R = torch.stack(
+            [
+                1 - 2 * (yy + zz),
+                2 * (xy - zw),
+                2 * (xz + yw),
+
+                2 * (xy + zw),
+                1 - 2 * (xx + zz),
+                2 * (yz - xw),
+
+                2 * (xz - yw),
+                2 * (yz + xw),
+                1 - 2 * (xx + yy),
+            ],
+            dim=-1,
+        ).reshape(pose.shape[:-1] + (3, 3))
+
+        # Assemble homogeneous transformation.
+        T = torch.zeros(
+            pose.shape[:-1] + (4, 4),
+            dtype=pose.dtype,
+            device=pose.device,
+        )
+
+        T[..., :3, :3] = R
+        T[..., :3, 3] = t
+        T[..., 3, 3] = 1.0
+
+        # NED -> OpenCV optical camera coordinates.
+        C = pose.new_tensor(
+            [
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [1.0, 0.0, 0.0],
+            ]
+        )
+
+        # Re-express both world and camera coordinates:
+        # T_cv = C @ T_ned @ C.T
+        T[..., :3, :3] = C @ R @ C.T
+        T[..., :3, 3] = (C @ t.unsqueeze(-1)).squeeze(-1)
+
+        return T
+
     # ------------------------------------------------------------------
     # TartanAir loader
     # ------------------------------------------------------------------
@@ -223,9 +555,9 @@ class TartanAirSceneFlowDataset(IterableDataset):
 
             subset_framenum=self.subset_framenum,
 
-            seq_stride=1,
+            seq_stride=self.seq_stride,
             frame_skip=self.frame_sep - 1,
-            batch_size=1,
+            batch_size=self.batch_size,
 
             num_workers=self.loader_workers,
 
@@ -269,217 +601,6 @@ class TartanAirSceneFlowDataset(IterableDataset):
         )
 
     # ------------------------------------------------------------------
-    # Camera-induced scene flow
-    # ------------------------------------------------------------------
-
-    def _compute_scene_flow(
-        self,
-        depth1: torch.Tensor,
-        pose1: torch.Tensor,
-        pose2: torch.Tensor,
-        intrinsics: torch.Tensor,
-    ):
-        """
-        Compute camera-induced scene flow analytically from:
-
-            depth1
-            pose1
-            pose2
-            camera intrinsics
-
-        The output uses the RAFT-3D representation:
-
-            flowxyz[..., 0] = du
-            flowxyz[..., 1] = dv
-            flowxyz[..., 2] = 1/Z2 - 1/Z1
-
-        Camera convention:
-
-            x = right
-            y = down
-            z = forward
-
-        Poses:
-
-            camera-to-world
-
-        Returns
-        -------
-        flow:
-            [2, H, W]
-
-        valid:
-            [H, W]
-
-        flowxyz:
-            [H, W, 3]
-        """
-
-        depth1 = depth1.float()
-        pose1 = pose1.float()
-        pose2 = pose2.float()
-        intrinsics = intrinsics.float()
-
-        fx, fy, cx, cy = intrinsics
-
-        h, w = depth1.shape
-
-        # --------------------------------------------------------------
-        # Pixel coordinates.
-        # --------------------------------------------------------------
-
-        v, u = torch.meshgrid(
-            torch.arange(
-                h,
-                device=depth1.device,
-                dtype=depth1.dtype,
-            ),
-            torch.arange(
-                w,
-                device=depth1.device,
-                dtype=depth1.dtype,
-            ),
-            indexing="ij",
-        )
-
-        # --------------------------------------------------------------
-        # Valid source depth.
-        # --------------------------------------------------------------
-
-        valid_depth = (
-            torch.isfinite(depth1)
-            & (depth1 > 0)
-        )
-
-        # --------------------------------------------------------------
-        # Back-project image 1 into 3-D.
-        #
-        # OpenCV convention:
-        #
-        #   x = right
-        #   y = down
-        #   z = forward
-        #
-        #   x = (u-cx) * z / fx
-        #   y = (v-cy) * z / fy
-        #   z = depth
-        # --------------------------------------------------------------
-
-        z1 = depth1
-        x1 = (u - cx) * z1 / fx
-        y1 = (v - cy) * z1 / fy
-
-        points1 = torch.stack(
-            [
-                x1,
-                y1,
-                z1,
-                torch.ones_like(z1),
-            ],
-            dim=-1,
-        )
-
-        # --------------------------------------------------------------
-        # Camera 1 -> camera 2.
-        #
-        # pose1 and pose2 are:
-        #
-        #   T_world_cam1
-        #   T_world_cam2
-        #
-        # Therefore:
-        #
-        #   T_cam2_cam1 =
-        #       inv(T_world_cam2) @ T_world_cam1
-        # --------------------------------------------------------------
-
-        T_cam2_from_cam1 = (
-            torch.linalg.inv(pose2)
-            @ pose1
-        )
-
-        points2 = (
-            points1.reshape(-1, 4)
-            @ T_cam2_from_cam1.T
-        ).reshape(
-            h,
-            w,
-            4,
-        )
-
-        x2 = points2[..., 0]
-        y2 = points2[..., 1]
-        z2 = points2[..., 2]
-
-        # --------------------------------------------------------------
-        # Valid transformed points.
-        # --------------------------------------------------------------
-
-        valid = (
-            valid_depth
-            & torch.isfinite(x2)
-            & torch.isfinite(y2)
-            & torch.isfinite(z2)
-            & (z2 > 0)
-        )
-
-        # --------------------------------------------------------------
-        # Project into image 2.
-        # --------------------------------------------------------------
-
-        u2 = fx * x2 / z2 + cx
-        v2 = fy * y2 / z2 + cy
-
-        valid &= (
-            torch.isfinite(u2)
-            & torch.isfinite(v2)
-            & (u2 >= 0)
-            & (u2 <= w - 1)
-            & (v2 >= 0)
-            & (v2 <= h - 1)
-        )
-
-        # --------------------------------------------------------------
-        # Optical flow.
-        # --------------------------------------------------------------
-
-        flow_u = u2 - u
-        flow_v = v2 - v
-
-        flow = torch.stack(
-            [
-                flow_u,
-                flow_v,
-            ],
-            dim=0,
-        )
-
-        # --------------------------------------------------------------
-        # RAFT-3D third component:
-        #
-        #     1/Z2 - 1/Z1
-        #
-        # This is inverse-depth change, not metric Z displacement.
-        # --------------------------------------------------------------
-
-        flow_z = 1.0 / z2 - 1.0 / z1
-
-        flowxyz = torch.stack(
-            [
-                flow_u,
-                flow_v,
-                flow_z,
-            ],
-            dim=-1,
-        )
-
-        # Remove invalid values.
-        flow[:, ~valid] = 0.0
-        flowxyz[~valid] = 0.0
-
-        return flow, valid, flowxyz
-
-    # ------------------------------------------------------------------
     # Iterate
     # ------------------------------------------------------------------
 
@@ -520,41 +641,37 @@ class TartanAirSceneFlowDataset(IterableDataset):
                     #
                     # Expected:
                     #
-                    #   images: [1, 2, 3, H, W]
-                    #   depths: [1, 2, H, W]
-                    #   poses:  [1, 2, 7]
+                    #   images: [B, 2, 3, H, W]
+                    #   depths: [B, 2, H, W]
+                    #   poses:  [B, 2, 7]
                     # ------------------------------------------------------
 
-                    images = images[0]
-                    depths = depths[0]
-                    poses = poses[0]
-
                     # BGR -> RGB
-                    images = images.flip(dims=[1])
+                    images = images.flip(dims=[2])
 
-                    if images.shape[0] != 2:
+                    if images.shape[1] != 2:
                         raise ValueError(
                             f"Expected two images, got "
                             f"shape {images.shape}"
                         )
 
-                    if depths.shape[0] != 2:
+                    if depths.shape[1] != 2:
                         raise ValueError(
                             f"Expected two depth maps, got "
                             f"shape {depths.shape}"
                         )
 
-                    if poses.shape[0] != 2:
+                    if poses.shape[1] != 2:
                         raise ValueError(
                             f"Expected two poses, got "
                             f"shape {poses.shape}"
                         )
 
-                    image1 = images[0].float()
-                    image2 = images[1].float()
+                    image1 = images[:, 0].float()
+                    image2 = images[:, 1].float()
 
-                    depth1 = depths[0].float()
-                    depth2 = depths[1].float()
+                    depth1 = depths[:, 0].float()
+                    depth2 = depths[:, 1].float()
 
                     # ------------------------------------------------------
                     # Convert poses:
@@ -562,24 +679,15 @@ class TartanAirSceneFlowDataset(IterableDataset):
                     # TartanAir NED -> OpenCV
                     # ------------------------------------------------------
 
-                    pose1 = torch.from_numpy(
-                        self.pose_to_matrix(
-                            poses[0].cpu().numpy()
-                        )
-                    ).float()
-
-                    pose2 = torch.from_numpy(
-                        self.pose_to_matrix(
-                            poses[1].cpu().numpy()
-                        )
-                    ).float()
+                    pose1 = self.pose_to_matrix_tf(poses[:, 0])
+                    pose2 = self.pose_to_matrix_tf(poses[:, 1])
 
                     # ------------------------------------------------------
                     # Intrinsics.
                     # ------------------------------------------------------
 
                     intrinsics = self._get_intrinsics(
-                        image1
+                        image1[0]
                     )
 
                     # ------------------------------------------------------
@@ -587,8 +695,8 @@ class TartanAirSceneFlowDataset(IterableDataset):
                     # RAFT-3D scene flow.
                     # ------------------------------------------------------
 
-                    flow_gt, valid_gt, flowxyz = (
-                        self._compute_scene_flow(
+                    flowxyz, flow3d, valid_gt = (
+                        compute_scene_flow(
                             depth1=depth1,
                             pose1=pose1,
                             pose2=pose2,
@@ -596,7 +704,7 @@ class TartanAirSceneFlowDataset(IterableDataset):
                         )
                     )
 
-                    valid_scene = valid_gt.clone()
+                    intrinsics = torch.stack([intrinsics] * len(image1))
 
                     # ------------------------------------------------------
                     # Return sample.
@@ -609,11 +717,11 @@ class TartanAirSceneFlowDataset(IterableDataset):
                         "depth1": depth1,
                         "depth2": depth2,
 
-                        "flow_gt": flow_gt,
                         "valid_gt": valid_gt,
 
                         "flowxyz": flowxyz,
-                        "valid_scene": valid_scene,
+
+                        "flow3d": flow3d,
 
                         "pose1": pose1,
                         "pose2": pose2,
@@ -733,6 +841,7 @@ class TartanAirSceneFlowDataset(IterableDataset):
 
         return total
 
+
 # ======================================================================
 # Convenience function
 # ======================================================================
@@ -748,6 +857,7 @@ def make_dataloader(
     subset_framenum=200,
     loader_workers=0,
     batch_size=1,
+    seq_stride=1,
 ):
     dataset = TartanAirSceneFlowDataset(
         root=root,
@@ -757,12 +867,10 @@ def make_dataloader(
         camera=camera,
         frame_sep=frame_sep,
         image_size=image_size,
+        batch_size=batch_size,
         subset_framenum=subset_framenum,
         loader_workers=loader_workers,
+        seq_stride=seq_stride,
     )
 
-    return DataLoader(
-        dataset,
-        batch_size=batch_size,
-        num_workers=0,
-    )
+    return dataset

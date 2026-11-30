@@ -44,6 +44,21 @@ def estimate_global_transform(Ts_up):
     return SE3.exp(twist).matrix()
 
 
+def matrix_to_quaternion(R):
+    m00, m01, m02 = R[0, 0], R[0, 1], R[0, 2]
+    m10, m11, m12 = R[1, 0], R[1, 1], R[1, 2]
+    m20, m21, m22 = R[2, 0], R[2, 1], R[2, 2]
+
+    qw = 0.5 * torch.sqrt(torch.clamp(1 + m00 + m11 + m22, min=0))
+    qx = 0.5 * torch.copysign(torch.sqrt(torch.clamp(1 + m00 - m11 - m22, min=0)), m21 - m12)
+    qy = 0.5 * torch.copysign(torch.sqrt(torch.clamp(1 - m00 + m11 - m22, min=0)), m02 - m20)
+    qz = 0.5 * torch.copysign(torch.sqrt(torch.clamp(1 - m00 - m11 + m22, min=0)), m10 - m01)
+
+    return torch.nn.functional.normalize(
+        torch.stack([qx, qy, qz, qw]), dim=0
+    )
+
+
 @torch.no_grad()
 def eval(args, config):
 
@@ -85,6 +100,8 @@ def eval(args, config):
 
     points_true = []
     points_estimated = []
+    quaternions_true = []
+    quaternions_estimated = []
 
     T_estimated = None
     final_pose2 = None
@@ -117,10 +134,13 @@ def eval(args, config):
         ]
 
         # Ground-truth trajectory.
-        T_true1 = pose1[0].detach().cpu().numpy()
-        points_true.append(T_true1[:3, 3].copy())
+        T_true1 = pose1[0].detach()
+        points_true.append(T_true1[:3, 3].cpu().numpy().copy())
+        quaternions_true.append(
+            matrix_to_quaternion(T_true1[:3, :3]).cpu().numpy()
+        )
 
-        final_pose2 = pose2[0].detach().cpu().numpy()
+        final_pose2 = pose2[0].detach()
 
         # Initialize estimated trajectory at ground-truth start.
         if T_estimated is None:
@@ -128,6 +148,9 @@ def eval(args, config):
 
             points_estimated.append(
                 T_estimated[:3, 3].cpu().numpy().copy()
+            )
+            quaternions_estimated.append(
+                matrix_to_quaternion(T_estimated[:3, :3]).cpu().numpy()
             )
 
         image1 = normalize_image(image1.float())
@@ -168,6 +191,9 @@ def eval(args, config):
         points_estimated.append(
             T_estimated[:3, 3].cpu().numpy().copy()
         )
+        quaternions_estimated.append(
+            matrix_to_quaternion(T_estimated[:3, :3]).cpu().numpy()
+        )
 
         num_processed += 1
 
@@ -180,36 +206,48 @@ def eval(args, config):
         raise RuntimeError("No samples were processed.")
 
     # Append the final ground-truth pose.
-    points_true.append(final_pose2[:3, 3].copy())
+    points_true.append(final_pose2[:3, 3].cpu().numpy().copy())
+    quaternions_true.append(
+        matrix_to_quaternion(final_pose2[:3, :3]).cpu().numpy()
+    )
 
     points_true = np.asarray(points_true)
     points_estimated = np.asarray(points_estimated)
+    quaternions_true = np.asarray(quaternions_true)
+    quaternions_estimated = np.asarray(quaternions_estimated)
 
     assert points_true.shape == points_estimated.shape, (
         f"Trajectory shape mismatch: "
         f"{points_true.shape} vs {points_estimated.shape}"
     )
 
+    assert quaternions_true.shape == quaternions_estimated.shape, (
+        f"Quaternion shape mismatch: "
+        f"{quaternions_true.shape} vs {quaternions_estimated.shape}"
+    )
+
     np.savez_compressed(
         os.path.join(args.output_dir, "trajectory.npz"),
         points_true=points_true,
         points_estimated=points_estimated,
+        quaternions_true=quaternions_true,
+        quaternions_estimated=quaternions_estimated,
         frameskip=args.frameskip,
     )
 
     np.savetxt(
         os.path.join(args.output_dir, "groundtruth.csv"),
-        points_true,
+        np.column_stack((points_true, quaternions_true)),
         fmt="%.9f",
-        header="x y z",
+        header="x y z qx qy qz qw",
         comments="",
     )
 
     np.savetxt(
         os.path.join(args.output_dir, "estimated.csv"),
-        points_estimated,
+        np.column_stack((points_estimated, quaternions_estimated)),
         fmt="%.9f",
-        header="x y z",
+        header="x y z qx qy qz qw",
         comments="",
     )
 

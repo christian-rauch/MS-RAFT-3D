@@ -3,6 +3,7 @@ import sys
 sys.path.append('.')
 
 import os
+import time
 import argparse
 
 import numpy as np
@@ -106,6 +107,7 @@ def eval(args, config):
     T_estimated = None
     final_pose2 = None
     num_processed = 0
+    total_inference_time = 0.0
 
     dataiter = iter(eval_loader)
 
@@ -156,6 +158,10 @@ def eval(args, config):
         image1 = normalize_image(image1.float())
         image2 = normalize_image(image2.float())
 
+        # Measure both model forward passes, including CUDA execution.
+        torch.cuda.synchronize()
+        inference_start = time.perf_counter()
+
         # Original flow forward pass, retained from the data-processing
         # pipeline. Its outputs are not used for metric computation.
         model(
@@ -178,6 +184,9 @@ def eval(args, config):
             iters=config["iterations"],
             train_mode=False,
         )
+
+        torch.cuda.synchronize()
+        total_inference_time += time.perf_counter() - inference_start
 
         # Estimate one global camera transform from the dense field.
         T_cam2_cam1 = estimate_global_transform(Ts_up)[0]
@@ -251,12 +260,17 @@ def eval(args, config):
         comments="",
     )
 
+    average_inference_time = total_inference_time / num_processed
+
     print()
     print("Trajectory export completed.")
     print("Processed pairs:", num_processed)
     print("Trajectory points:", len(points_true))
     print("Ground-truth shape:", points_true.shape)
     print("Estimated shape:", points_estimated.shape)
+    print(f"Total inference time: {total_inference_time:.4f} s")
+    print(f"Average inference time per pair: {average_inference_time * 1000:.2f} ms")
+    print(f"Average inference rate: {1.0 / average_inference_time:.2f} pairs/s")
     print("Output directory:", args.output_dir)
 
 

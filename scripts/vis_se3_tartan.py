@@ -179,7 +179,7 @@ def eval(args, config):
 
         twist_se3 = Ts_up.log()
 
-        # Export true and estimated twist fields and their error
+        # Export true and estimated twist fields
         twist_estimated = twist_se3.squeeze(0).cpu().numpy()
 
         twist_true = np.broadcast_to(
@@ -187,16 +187,42 @@ def eval(args, config):
             twist_estimated.shape
         ).copy()
 
-        twist_error = twist_estimated - twist_true
+        # Compute position and orientation error magnitudes directly from transformation matrices.
+        #
+        # position_error:
+        #   Euclidean translation error ||t_estimated - t_true||.
+        #   Units: same as the translation units in the input poses (metres for TartanAir).
+        #   Range: [0, +inf).
+        #
+        # orientation_error:
+        #   Geodesic rotation error on SO(3):
+        #   acos((trace(R_estimated @ R_true.T) - 1) / 2).
+        #   Units: radians.
+        #   Range: [0, pi].
+        T_error = Ts_up.matrix() @ torch.linalg.inv(T21).unsqueeze(1).unsqueeze(1)
 
-        # twist_error_mean = np.mean(twist_error, axis=(0, 1))
-        # print(f"Sample {i}: mean twist error = {twist_error_mean}")
+        position_error = torch.linalg.norm(T_error[..., :3, 3], dim=-1)
+
+        trace = torch.diagonal(
+            T_error[..., :3, :3], dim1=-2, dim2=-1
+        ).sum(dim=-1)
+
+        cos_angle = torch.clamp((trace - 1.0) / 2.0, -1.0, 1.0)
+        orientation_error = torch.acos(cos_angle)
+
+        # Print mean position and orientation errors
+        print(
+            f"Sample {i:06d}: "
+            f"Mean position error: {position_error.mean().item():.6f} m, "
+            f"Mean orientation error: {orientation_error.mean().item():.6f} rad"
+        )
 
         np.savez_compressed(
             os.path.join(args.output_dir, f"sample_{i:06d}.npz"),
             twist_true=twist_true,
             twist_estimated=twist_estimated,
-            twist_error=twist_error,
+            position_error=position_error.squeeze(0).cpu().numpy(),
+            orientation_error=orientation_error.squeeze(0).cpu().numpy(),
         )
 
     metrics_avg = ma.average()

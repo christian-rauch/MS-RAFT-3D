@@ -22,6 +22,21 @@ VAL_FREQ = 5000
 SAVE_FREQ = 5000
 
 
+# all "Domes" type environment
+# https://tartanair.org/environments.html
+env_domes = ["AmericanDiner", "CountryHouse", "Office", "Restaurant", "Supermarket", "ArchVizTinyHouseDay", "House", "OldBrickHouseDay", "RetroOffice"]
+
+# all left pinhole camera views
+# "lcam_front", "lcam_back", "lcam_left", "lcam_right", "lcam_top", "lcam_bottom",
+
+# train: all but "lcam_back"
+pinhole_camera_views_train = [
+    "lcam_front",
+    "lcam_left", "lcam_right",
+    "lcam_top", "lcam_bottom",
+]
+
+
 def save_model(model, optimizer, config, phase, current_step):
     folder = 'checkpoints'
     if config['checkpoint_save_path'] is not None:
@@ -148,10 +163,12 @@ def train(config, frameskip=1):
         # TartanAir V2
         dataloader = make_dataloader(
             root="/mnt/cps_persistent1_shared/datasets/public/TartanAir/data_v2",
-            envs=["ArchVizTinyHouseDay"],
+            # envs=["ArchVizTinyHouseDay"],
+            envs=env_domes,
             difficulties=["easy"],
-            trajectories=["P000", "P001", "P002", "P003", "P004", "P005", "P006"],
-            camera="lcam_front",
+            # trajectories=["P000", "P001", "P002", "P003", "P004", "P005", "P006"],
+            # camera="lcam_front",
+            camera=pinhole_camera_views_train,
             frame_sep=frameskip,
             loader_workers=1,
             batch_size=2,

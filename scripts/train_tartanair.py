@@ -170,8 +170,8 @@ def train(config, frameskip=1):
             # camera="lcam_front",
             camera=pinhole_camera_views_train,
             frame_sep=frameskip,
-            loader_workers=1,
-            batch_size=2,
+            loader_workers=32,
+            batch_size=3,
         )
 
         train_phase(dataloader, model, optimizer, scheduler, phase, logger, config)

@@ -296,7 +296,7 @@ class TartanAirSceneFlowDataset(IterableDataset):
         envs: Sequence[str],
         difficulties: Sequence[str] = ("easy",),
         trajectories: Sequence[str] = ("P000",),
-        camera: str = "lcam_front",
+        camera: str | Sequence[str] = "lcam_front",
         frame_sep: int = 1,
         image_size: Sequence[int] | None = (640, 640),
         batch_size: int = 4,
@@ -310,13 +310,21 @@ class TartanAirSceneFlowDataset(IterableDataset):
         self.envs = list(envs)
         self.difficulties = list(difficulties)
         self.trajectories = list(trajectories)
-        self.camera = camera
+        if isinstance(camera, str):
+            self.cameras = [camera]
+        else:
+            self.cameras = camera
         self.frame_sep = int(frame_sep)
         self.image_size = image_size
         self.batch_size = batch_size
         self.subset_framenum = subset_framenum
         self.loader_workers = loader_workers
         self.seq_stride = int(seq_stride)
+
+        if not self.cameras:
+            raise ValueError(
+                "camera must contain at least one camera name."
+            )
 
         if not self.trajectories:
             raise ValueError(
@@ -541,9 +549,7 @@ class TartanAirSceneFlowDataset(IterableDataset):
                 "pose",
             ],
 
-            camera_name=[
-                self.camera,
-            ],
+            camera_name=self.cameras,
 
             new_image_shape_hw=image_shape,
 
@@ -616,24 +622,31 @@ class TartanAirSceneFlowDataset(IterableDataset):
         """
 
         try:
+            # (batch, camera) pairs still to be processed.
+            pending = []
+
             while True:
                 try:
                     # ------------------------------------------------------
                     # Load next pair.
                     # ------------------------------------------------------
 
-                    batch = tartanair_loader.load_sample()
+                    if not pending:
+                        batch = tartanair_loader.load_sample()
+                        pending = [(batch, c) for c in self.cameras]
+
+                    batch, camera = pending.pop(0)
 
                     images = batch[
-                        f"image_{self.camera}"
+                        f"image_{camera}"
                     ]
 
                     depths = batch[
-                        f"depth_{self.camera}"
+                        f"depth_{camera}"
                     ]
 
                     poses = batch[
-                        f"pose_{self.camera}"
+                        f"pose_{camera}"
                     ]
 
                     # ------------------------------------------------------
@@ -728,7 +741,7 @@ class TartanAirSceneFlowDataset(IterableDataset):
 
                         "intrinsics": intrinsics,
                         "frame_sep": self.frame_sep,
-                        "camera": self.camera,
+                        "camera": camera,
                     }
 
                 except StopIteration:
@@ -787,7 +800,7 @@ class TartanAirSceneFlowDataset(IterableDataset):
             ta_loader.compile_modality_and_cameraname(
                 self.difficulties,
                 ["image"],
-                [self.camera],
+                self.cameras,
             )
         )
 
@@ -839,7 +852,8 @@ class TartanAirSceneFlowDataset(IterableDataset):
                         len(frames) - self.frame_sep,
                     )
 
-        return total
+        # Every camera contributes the same number of frame pairs.
+        return total * len(self.cameras)
 
 
 # ======================================================================
@@ -851,7 +865,7 @@ def make_dataloader(
     envs,
     difficulties=("easy",),
     trajectories=("P000",),
-    camera="lcam_front",
+    camera: str | Sequence[str] = "lcam_front",
     frame_sep=1,
     image_size=(640, 640),
     subset_framenum=200,
